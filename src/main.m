@@ -21,6 +21,25 @@ static NSString *SystemValue(const char *name)
 }
 
 
+static void ProbeLogLine(NSString *line)
+{
+    static NSFileHandle *handle;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *path = [NSHomeDirectory()
+            stringByAppendingPathComponent:@"Documents/RebootProbe.log"];
+        [NSFileManager.defaultManager createFileAtPath:path
+                                              contents:nil
+                                            attributes:nil];
+        handle = [NSFileHandle fileHandleForWritingAtPath:path];
+        [handle seekToEndOfFile];
+    });
+    if (!handle || !line.length) return;
+    NSData *data = [[line stringByAppendingString:@"\n"]
+        dataUsingEncoding:NSUTF8StringEncoding];
+    @try { [handle writeData:data]; } @catch (__unused NSException *e) {}
+}
+
 static BOOL RC24KptrOK(uint64_t v)
 {
     if (!v || (v >> 48) != 0xffff) return NO;
@@ -229,7 +248,7 @@ static uint64_t RC24ProcByAllprocWalk(uint32_t wantPID, uint64_t allproc,
 - (NSString *)headerText
 {
     return [NSString stringWithFormat:
-        @"Terminus - STAGE 4 REMOTECALL PREFLIGHT (READ-ONLY)\n%@ / %@\n\nKernel pointers only; no writes / no thread injection. Tap RUN RC PREFLIGHT.\n",
+        @"Reboot Probe - SAFE READ-ONLY TEST\n%@ / %@\n\nKRW init + read-only kernel reads of self, SpringBoard and launchd.\nNo writes, no thread injection, no RemoteCall, no reboot.\nTap RUN READ TEST.\n",
         SystemValue("hw.machine"), SystemValue("kern.osversion")];
 }
 
@@ -255,7 +274,7 @@ static uint64_t RC24ProcByAllprocWalk(uint32_t wantPID, uint64_t allproc,
     self.runButton.tintColor = UIColor.blackColor;
     self.runButton.titleLabel.font = [UIFont monospacedSystemFontOfSize:14
                                                                weight:UIFontWeightSemibold];
-    [self.runButton setTitle:@"RUN RC PREFLIGHT" forState:UIControlStateNormal];
+    [self.runButton setTitle:@"RUN READ TEST" forState:UIControlStateNormal];
     [self.runButton addTarget:self action:@selector(run)
              forControlEvents:UIControlEventTouchUpInside];
 
@@ -290,6 +309,8 @@ static uint64_t RC24ProcByAllprocWalk(uint32_t wantPID, uint64_t allproc,
 
 - (void)appendNow:(NSString *)line
 {
+    if (!line.length) return;
+    ProbeLogLine(line);
     self.output.text = [self.output.text stringByAppendingFormat:@"%@\n", line];
     [self.output scrollRangeToVisible:NSMakeRange(self.output.text.length, 0)];
 }
@@ -354,8 +375,9 @@ static uint64_t RC24ProcByAllprocWalk(uint32_t wantPID, uint64_t allproc,
     self.runButton.enabled = NO;
     self.output.text = self.headerText;
     [self.runButton setTitle:@"PREFLIGHT" forState:UIControlStateNormal];
-    [self appendStage:@"Stage 4  RemoteCall read-only preflight"];
-    [self append:@"No SpringBoard writes, no thread injection. KRW init + kernel pointer chain reads only."];
+    ProbeLogLine(@"\n=== Reboot Probe safe read test started ===");
+    [self appendStage:@"Safe read-only probe"];
+    [self append:@"No kernel writes, no thread injection, no RemoteCall. KRW init + kernel pointer chain reads only."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         krw_log_block_t logger = ^(NSString *line) {
@@ -393,6 +415,14 @@ static uint64_t RC24ProcByAllprocWalk(uint32_t wantPID, uint64_t allproc,
 
         BOOL ok = YES;
         NSString *failReason = @"";
+        uint64_t kheader = 0;
+        BOOL kheaderOK = RC24Read64(info.kernelBase, &kheader);
+        [self append:[NSString stringWithFormat:
+            @"kernelBase %#llx firstQword=%#llx ok=%d (expect %#llx)",
+            info.kernelBase, kheader, kheaderOK, 0x100000cfeedfacfULL]];
+        if (!kheaderOK || kheader != 0x100000cfeedfacfULL) {
+            ok = NO; failReason = @"kernel Mach-O header read failed";
+        }
         uint64_t allproc = RC24B119_ALLPROC_STATIC + slide;
         uint64_t firstProc = 0;
         BOOL allprocOK = RC24ReadPtr(allproc, &firstProc);
@@ -556,18 +586,102 @@ static uint64_t RC24ProcByAllprocWalk(uint32_t wantPID, uint64_t allproc,
             }
         }
 
+        // Read-only launchd walk: locates PID 1 proc/task/space/thread chain.
+        if (ok) {
+            [self append:@"RC24 launchd: scanning allproc for pid 1 (read-only)..."];
+            uint64_t ldCur = firstProc;
+            uint64_t ldProc = 0;
+            int ldScanned = 0;
+            for (int i = 0; i < 600 && RC24KptrOK(ldCur); ++i) {
+                ldScanned++;
+                uint32_t lpid = 0;
+                if (RC24Read32(ldCur + RC24B119_PROC_PID, &lpid) && lpid == 1) {
+                    ldProc = ldCur;
+                    break;
+                }
+                uint64_t rawNext = 0;
+                if (!RC24Read64(ldCur, &rawNext)) break;
+                uint64_t next = RC24Canon(rawNext);
+                if (!next || next == ldCur || next == allproc || !RC24KptrOK(next)) break;
+                ldCur = next;
+            }
+            if (ldProc) {
+                char comm[24] = {0};
+                RC24ProcComm(ldProc, comm, sizeof(comm));
+                uint64_t ldRO = 0, ldTaskViaRO = 0, ldTaskDirect = 0;
+                uint64_t ldTask = RC24TaskForProc(ldProc, &ldRO,
+                    &ldTaskDirect, &ldTaskViaRO);
+                uint64_t ldSpace = 0, ldMap = 0, ldThreads = 0, ldBSD = 0;
+                BOOL ldTaskOK = RC24KptrOK(ldTask);
+                if (ldTaskOK) {
+                    RC24ReadPtr(ldTask + RC24B119_TASK_ITK_SPACE, &ldSpace);
+                    RC24ReadPtr(ldTask + RC24B119_TASK_MAP, &ldMap);
+                    RC24ReadPtr(ldTask + RC24B119_TASK_THREADS, &ldThreads);
+                    RC24ReadPtr(ldTask + RC24B119_TASK_BSD_INFO_RO, &ldBSD);
+                }
+                [self append:[NSString stringWithFormat:
+                    @"RC24 launchd: FOUND proc=%#llx pid=1 comm='%s' procRO=%#llx taskViaRO=%#llx taskDirect=%#llx task=%#llx(ok=%d) space=%#llx map=%#llx threadsHead=%#llx bsdInfoRO=%#llx scanned=%d",
+                    ldProc, comm, ldRO, ldTaskViaRO, ldTaskDirect, ldTask,
+                    ldTaskOK, ldSpace, ldMap, ldThreads, ldBSD, ldScanned]];
+                int ldThreadCount = 0;
+                if (ldTaskOK && RC24KptrOK(ldThreads)) {
+                    uint64_t headAddr = ldTask + RC24B119_TASK_THREADS;
+                    uint64_t tcur = ldThreads;
+                    for (int i = 0; i < 16 && RC24KptrOK(tcur) && tcur != headAddr; ++i) {
+                        uint64_t tro = 0, next = 0;
+                        BOOL troOK = RC24ReadPtr(tcur + RC24B119_THREAD_T_TRO, &tro);
+                        uint64_t troOwner = 0, troTask = 0;
+                        if (troOK) {
+                            RC24ReadPtr(tro + RC24B119_THREAD_RO_OWNER, &troOwner);
+                            RC24ReadPtr(tro + RC24B119_THREAD_RO_TASK, &troTask);
+                        }
+                        uint32_t options = 0, ctid = 0, ast = 0;
+                        uint64_t kstack = 0;
+                        RC24Read32(tcur + RC24B119_THREAD_OPTIONS, &options);
+                        RC24Read32(tcur + RC24B119_THREAD_CTID, &ctid);
+                        RC24Read32(tcur + RC24B119_THREAD_AST, &ast);
+                        RC24ReadPtr(tcur + RC24B119_THREAD_KSTACKPTR, &kstack);
+                        BOOL nextOK = RC24ReadPtr(tcur + RC24B119_THREAD_TASK_THREADS, &next);
+                        if (i < 4) {
+                            [self append:[NSString stringWithFormat:
+                                @"RC24 launchd thread[%d]: %#llx tro=%#llx(ok=%d owner=%#llx task=%#llx match=%d) next=%#llx(ok=%d) options=%#x ctid=%u ast=%#x kstack=%#llx",
+                                i, tcur, tro, troOK, troOwner, troTask,
+                                troTask == ldTask, next, nextOK, options, ctid,
+                                ast, kstack]];
+                        }
+                        if (troOK && troTask == ldTask) ldThreadCount++;
+                        if (!nextOK) break;
+                        if (next == tcur || next == headAddr) break;
+                        tcur = next;
+                    }
+                    [self append:[NSString stringWithFormat:
+                        @"RC24 launchd: thread chain scanned, matchingTaskThreads=%d",
+                        ldThreadCount]];
+                }
+                if (!ldTaskOK || !RC24KptrOK(ldSpace) || !RC24KptrOK(ldThreads)) {
+                    ok = NO; failReason = @"launchd proc_ro/task/space/threads chain invalid";
+                } else if (ldThreadCount == 0) {
+                    ok = NO; failReason = @"launchd has no matching thread";
+                }
+            } else {
+                [self append:[NSString stringWithFormat:
+                    @"RC24 launchd: NOT FOUND after scanning=%d", ldScanned]];
+                ok = NO; failReason = @"launchd process not found";
+            }
+        }
+
         int endStatus = krw_kread_bulk_session_end();
         int deinitStatus = krw_deinit();
         [self append:[NSString stringWithFormat:
             @"bulk_session_end=%d deinit=%d", endStatus, deinitStatus]];
         if (ok && endStatus == KRWStatusOK && deinitStatus == KRWStatusOK) {
             [self appendStage:@"PASS"];
-            [self append:@"STAGE 4 REMOTECALL PREFLIGHT PASS: read-only chain proc/proc_ro/task/thread/ipc verified on device."];
+            [self append:@"SAFE READ-ONLY PROBE PASS: self / SpringBoard / launchd chains read; no writes, no RemoteCall, no reboot."];
             [self finish:KRWStatusOK];
         } else {
             [self appendStage:@"FAIL"];
             [self append:[NSString stringWithFormat:
-                @"STAGE 4 REMOTECALL PREFLIGHT FAIL: %@ (end=%d deinit=%d)",
+                @"SAFE READ-ONLY PROBE FAIL: %@ (end=%d deinit=%d)",
                 failReason, endStatus, deinitStatus]];
             [self finish:KRWStatusVerificationFailed];
         }

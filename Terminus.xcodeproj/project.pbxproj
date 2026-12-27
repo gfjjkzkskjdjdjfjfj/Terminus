@@ -336,7 +336,7 @@
 					"-lcompression",
 					"-lz",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.0xjohnny.Terminus;
+				PRODUCT_BUNDLE_IDENTIFIER = com.romashkatea.rebootprobe;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SUPPORTED_PLATFORMS = iphoneos;
@@ -367,7 +367,7 @@
 					"-lcompression",
 					"-lz",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.0xjohnny.Terminus;
+				PRODUCT_BUNDLE_IDENTIFIER = com.romashkatea.rebootprobe;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE_SPECIFIER = "";
 				SUPPORTED_PLATFORMS = iphoneos;
