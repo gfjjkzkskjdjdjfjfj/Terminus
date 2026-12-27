@@ -32,7 +32,7 @@ static NSString *SystemValue(const char *name)
 - (NSString *)headerText
 {
     return [NSString stringWithFormat:
-        @"Terminus - STAGE 2 READ-ONLY\n%@ / %@\n\nkrw_init + kernel header read only. No write tests. Tap RUN READ TEST.\n",
+        @"Terminus - STAGE 3 WRITE TEST\n%@ / %@\n\nOne qword write + readback + restore in reversibleScratch only. Tap RUN WRITE TEST.\n",
         SystemValue("hw.machine"), SystemValue("kern.osversion")];
 }
 
@@ -58,7 +58,7 @@ static NSString *SystemValue(const char *name)
     self.runButton.tintColor = UIColor.blackColor;
     self.runButton.titleLabel.font = [UIFont monospacedSystemFontOfSize:14
                                                                weight:UIFontWeightSemibold];
-    [self.runButton setTitle:@"RUN READ TEST" forState:UIControlStateNormal];
+    [self.runButton setTitle:@"RUN WRITE TEST" forState:UIControlStateNormal];
     [self.runButton addTarget:self action:@selector(run)
              forControlEvents:UIControlEventTouchUpInside];
 
@@ -157,8 +157,8 @@ static NSString *SystemValue(const char *name)
     self.runButton.enabled = NO;
     self.output.text = self.headerText;
     [self.runButton setTitle:@"INITIALIZING" forState:UIControlStateNormal];
-    [self appendStage:@"1/2  Initialize"];
-    [self append:@"Stage 2 read-only: krw_init, then bulk read of the kernel Mach-O header. No public write calls or probes."];
+    [self appendStage:@"1/3  Initialize"];
+    [self append:@"Stage 3: krw_init + one qword write/readback/restore inside reversibleScratch only."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         krw_log_block_t logger = ^(NSString *line) {
@@ -176,15 +176,23 @@ static NSString *SystemValue(const char *name)
             return;
         }
         KRWInfo info = krw_info();
-        [self setRunTitle:@"READING"];
-        [self appendStage:@"2/2  Read-only kernel header test"];
+        uint64_t target = info.reversibleScratchBase;
+        if (target == 0 || info.reversibleScratchSize < sizeof(uint64_t)) {
+            [self appendStage:@"FAIL"];
+            [self append:[NSString stringWithFormat:
+                @"reversibleScratch unavailable base=%#llx size=%zu",
+                target, info.reversibleScratchSize]];
+            krw_deinit();
+            [self finish:KRWStatusNotReady];
+            return;
+        }
+        [self setRunTitle:@"TESTING"];
+        [self appendStage:@"2/3  Open acknowledged bulk session"];
         [self append:[NSString stringWithFormat:
-            @"krw_init OK\nkernelBase=%#llx\nkernelSlide=%#llx\ncapabilities=%#llx\nprimitiveReadSize=%zu sourceGuardSize=%zu bulkReadWindow=%zu\nreversibleScratch=%#llx scratchSize=%zu",
+            @"krw_init OK\nkernelBase=%#llx\nkernelSlide=%#llx\ncapabilities=%#llx\nreversibleScratch=%#llx scratchSize=%zu\ntarget=%#llx (inside reserved reversibleScratch only)",
             info.kernelBase, info.kernelSlide, info.capabilities,
-            info.primitiveReadSize, info.sourceGuardSize,
-            info.bulkReadWindowSize, info.reversibleScratchBase,
-            info.reversibleScratchSize]];
-        [self append:@"Opening acknowledged host_statistics64 bulk session (read-only API; internal cache-pointer plumbing only)."];
+            target, info.reversibleScratchSize, target]];
+
         int beginStatus = krw_kread_bulk_session_begin();
         if (beginStatus != KRWStatusOK) {
             NSString *beginError = [krw_last_error() copy];
@@ -197,14 +205,54 @@ static NSString *SystemValue(const char *name)
             [self finish:beginStatus];
             return;
         }
-        uint64_t header = 0;
-        int readStatus = krw_kreadbuf(info.kernelBase, &header, sizeof(header));
-        NSString *readError = [krw_last_error() copy];
-        BOOL headerOK = readStatus == KRWStatusOK &&
-            (uint32_t)header == 0xfeedfacfU;
+
+        [self appendStage:@"3/3  Qword write / readback / restore"];
+        uint64_t baseline = 0;
+        int baseReadStatus = krw_kreadbuf(target, &baseline, sizeof(baseline));
         [self append:[NSString stringWithFormat:
-            @"kreadbuf(kernelBase, 8) status=%d value=%#llx (low32=%#x expected=0xfeedfacf) error=%@",
-            readStatus, header, (uint32_t)header, readError ?: @""]];
+            @"baseline kreadbuf(%#llx) status=%d value=%#llx error=%@",
+            target, baseReadStatus, baseline, krw_last_error() ?: @""]];
+        if (baseReadStatus != KRWStatusOK) {
+            int endStatus = krw_kread_bulk_session_end();
+            int deinitStatus = krw_deinit();
+            [self appendStage:@"FAIL"];
+            [self append:[NSString stringWithFormat:
+                @"baseline read failed; no write issued. end=%d deinit=%d", endStatus, deinitStatus]];
+            [self finish:baseReadStatus];
+            return;
+        }
+
+        uint64_t testValue = 0x5354414745333231ULL; // ASCII-ish marker
+        if (testValue == baseline) testValue ^= 0x0101010101010101ULL;
+        [self append:[NSString stringWithFormat:
+            @"writing test qword=%#llx to reversibleScratch (%#llx)", testValue, target]];
+        int writeStatus = krw_kwritebuf(target, &testValue, sizeof(testValue));
+        NSString *writeError = [krw_last_error() copy];
+        [self append:[NSString stringWithFormat:
+            @"kwritebuf status=%d error=%@", writeStatus, writeError ?: @""]];
+
+        uint64_t observed = 0;
+        int readStatus = krw_kreadbuf(target, &observed, sizeof(observed));
+        BOOL writeOK = writeStatus == KRWStatusOK && readStatus == KRWStatusOK &&
+            observed == testValue;
+        [self append:[NSString stringWithFormat:
+            @"readback status=%d value=%#llx expected=%#llx match=%d error=%@",
+            readStatus, observed, testValue, observed == testValue,
+            krw_last_error() ?: @""]];
+
+        [self append:[NSString stringWithFormat:
+            @"restoring baseline qword=%#llx", baseline]];
+        int restoreStatus = krw_kwritebuf(target, &baseline, sizeof(baseline));
+        NSString *restoreError = [krw_last_error() copy];
+        uint64_t observedRestore = 0;
+        int restoreReadStatus = krw_kreadbuf(target, &observedRestore, sizeof(observedRestore));
+        BOOL restoreOK = restoreStatus == KRWStatusOK &&
+            restoreReadStatus == KRWStatusOK && observedRestore == baseline;
+        [self append:[NSString stringWithFormat:
+            @"restore kwritebuf status=%d error=%@\nrestore readback status=%d value=%#llx expected=%#llx match=%d",
+            restoreStatus, restoreError ?: @"", restoreReadStatus,
+            observedRestore, baseline, observedRestore == baseline]];
+
         int endStatus = krw_kread_bulk_session_end();
         NSString *endError = [krw_last_error() copy];
         int deinitStatus = krw_deinit();
@@ -212,17 +260,19 @@ static NSString *SystemValue(const char *name)
         [self append:[NSString stringWithFormat:
             @"bulk_session_end=%d %@\ndeinit=%d %@",
             endStatus, endError ?: @"", deinitStatus, deinitError ?: @""]];
-        if (headerOK && endStatus == KRWStatusOK) {
+
+        if (writeOK && restoreOK && endStatus == KRWStatusOK && deinitStatus == KRWStatusOK) {
             [self appendStage:@"PASS"];
             [self append:[NSString stringWithFormat:
-                @"READ-ONLY PASS: kernel Mach-O header qword=%#llx (magic=%#x) read at %#llx.",
-                header, (uint32_t)header, info.kernelBase]];
+                @"WRITE TEST PASS: reversibleScratch %#llx baseline=%#llx wrote=%#llx readback=%#llx restored=%#llx; session ended cleanly.",
+                target, baseline, testValue, observed, observedRestore]];
             [self finish:KRWStatusOK];
         } else {
             [self appendStage:@"FAIL"];
             [self append:[NSString stringWithFormat:
-                @"READ-ONLY FAIL: readStatus=%d header=%#llx endStatus=%d deinit=%d",
-                readStatus, header, endStatus, deinitStatus]];
+                @"WRITE TEST FAIL: writeOK=%d restoreOK=%d end=%d deinit=%d target=%#llx baseline=%#llx test=%#llx observed=%#llx restoredObserved=%#llx",
+                writeOK, restoreOK, endStatus, deinitStatus, target,
+                baseline, testValue, observed, observedRestore]];
             [self finish:KRWStatusVerificationFailed];
         }
     });

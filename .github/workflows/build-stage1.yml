@@ -1,9 +1,9 @@
-name: Build Terminus Stage 2 Read-Only IPA
+name: Build Terminus Stage 3 Write Test IPA
 
 on:
   workflow_dispatch:
   push:
-    branches: [ stage2-readonly ]
+    branches: [ stage3-writetest ]
 
 jobs:
   build:
@@ -34,9 +34,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/Payload"
           cp -R "$APP_PATH" "$RUNNER_TEMP/Payload/"
           cd "$RUNNER_TEMP"
-          zip -qry Terminus-Stage2-ReadOnly.ipa Payload
+          zip -qry Terminus-Stage3-WriteTest.ipa Payload
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Terminus-Stage2-IPA
-          path: ${{ runner.temp }}/Terminus-Stage2-ReadOnly.ipa
+          name: Terminus-Stage3-IPA
+          path: ${{ runner.temp }}/Terminus-Stage3-WriteTest.ipa
