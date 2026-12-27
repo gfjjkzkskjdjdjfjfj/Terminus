@@ -13,8 +13,10 @@
  *     the A16 24A446 layout gives static 0xfffffff00afa0240.
  *   - pid_hash_descriptor: 4 xrefs; proc_find at 0xfffffff00a927568 loads it
  *     from 0xfffffff00afdf1e8.
- * Struct layouts are the A16 39-bit layout (24A446) and are validated
- * read-only on device by the Stage 4 preflight before any write use.
+ * Struct layouts are the A16 39-bit layout validated read-only on device by
+ * Stage 4 (self + SpringBoard chains passed). On 24B119 the task pointer is
+ * resolved through proc_ro (proc+0x18 -> proc_ro+0x8); the direct
+ * proc+0x768 slot reads zero. Always prefer proc_ro->pr_task for targets.
  */
 #define RC24B119_ALLPROC_STATIC             0xfffffff00afa0240ULL
 #define RC24B119_PID_HASH_DESCRIPTOR_STATIC 0xfffffff00afdf1e8ULL
@@ -28,7 +30,7 @@
 #define RC24B119_PROC_PROC_RO               0x018
 #define RC24B119_PROC_PID                   0x060
 #define RC24B119_PROC_NAME                  0x56D
-#define RC24B119_PROC_TASK                  0x768
+#define RC24B119_PROC_TASK                  0x768 /* reads 0 on 24B119: use proc_ro->pr_task */
 
 /* struct proc_ro */
 #define RC24B119_PROC_RO_TASK               0x008
