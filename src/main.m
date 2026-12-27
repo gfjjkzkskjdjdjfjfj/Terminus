@@ -32,7 +32,7 @@ static NSString *SystemValue(const char *name)
 - (NSString *)headerText
 {
     return [NSString stringWithFormat:
-        @"Terminus - STAGE 1 PREFLIGHT (KASLR ONLY)\n%@ / %@\n\nNo ANE / no kernel R/W. Tap RUN PREFLIGHT.\n",
+        @"Terminus - STAGE 2 READ-ONLY\n%@ / %@\n\nkrw_init + kernel header read only. No write tests. Tap RUN READ TEST.\n",
         SystemValue("hw.machine"), SystemValue("kern.osversion")];
 }
 
@@ -58,7 +58,7 @@ static NSString *SystemValue(const char *name)
     self.runButton.tintColor = UIColor.blackColor;
     self.runButton.titleLabel.font = [UIFont monospacedSystemFontOfSize:14
                                                                weight:UIFontWeightSemibold];
-    [self.runButton setTitle:@"RUN PREFLIGHT" forState:UIControlStateNormal];
+    [self.runButton setTitle:@"RUN READ TEST" forState:UIControlStateNormal];
     [self.runButton addTarget:self action:@selector(run)
              forControlEvents:UIControlEventTouchUpInside];
 
@@ -157,107 +157,76 @@ static NSString *SystemValue(const char *name)
     self.runButton.enabled = NO;
     self.output.text = self.headerText;
     [self.runButton setTitle:@"INITIALIZING" forState:UIControlStateNormal];
-    [self appendStage:@"1/1  Preflight"];
-    [self append:@"Checking exact profile, kernelcache UUID and resolving KASLR slide (no ANE init)."];
+    [self appendStage:@"1/2  Initialize"];
+    [self append:@"Stage 2 read-only: krw_init, then bulk read of the kernel Mach-O header. No public write calls or probes."];
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
-        BOOL kaslrOnly = YES; // Stage 1 build: never enter ANE/kernel R/W setup.
-        BOOL standardProofDuringInit =
-            [arguments containsObject:@"--krw-proof"];
-        BOOL bulkProofDuringInit =
-            [arguments containsObject:@"--fast-bulk-rw-proof"];
-        BOOL proofDuringInit = standardProofDuringInit || bulkProofDuringInit;
         krw_log_block_t logger = ^(NSString *line) {
             [self appendLog:line];
         };
         int status = krw_init(logger);
-
-        if (kaslrOnly) {
-            if (status == KRWStatusSlideStaged) {
-                [self appendStage:@"PASS"];
-                [self append:@"PREFLIGHT PASS: profile matched, exact kernelcache/UUID accepted, KASLR slide resolved and cached."];
-                [self append:@"No ANE model was loaded and no kernel read/write was attempted."];
-                [self finish:KRWStatusOK];
-            } else {
-                [self appendStage:@"FAIL"];
-                [self append:@"PREFLIGHT-ONLY STOP: init returned without staged KASLR; refusing to continue."];
-                [self append:krw_last_error() ?: @"preflight failed"];
-                [self finish:status == KRWStatusOK ? KRWStatusPrimitiveFailed : status];
-            }
-            return;
-        }
         if (status == KRWStatusSlideStaged) {
-            [self append:@"KASLR slide cached. Continuing initialization."];
+            [self append:@"KASLR slide staged; calling krw_init again to finish initialization."];
             status = krw_init(logger);
         }
         if (status != KRWStatusOK) {
             [self appendStage:@"FAIL"];
-            [self append:krw_last_error() ?: @"Initialization failed."];
+            [self append:krw_last_error() ?: @"krw_init failed."];
             [self finish:status];
             return;
         }
-
-        NSString *machine = [SystemValue("hw.machine") lowercaseString];
-        NSString *build = SystemValue("kern.osversion");
-        // A zero read guard is reported only after this session has opened
-        // its socket carrier and stopped ANE. Select its cleanup path from
-        // that live state rather than from a fixed device name.
-        KRWInfo sessionInfo = krw_info();
-        BOOL stableSocket = sessionInfo.primitiveReadSize == sizeof(uint64_t) &&
-            sessionInfo.sourceGuardSize == 0;
-        NSString *suite = @"kernel I/O conformance";
-        if (stableSocket) {
-            suite = @"stable socket regression";
-        } else if (bulkProofDuringInit) {
-            suite = @"bulk regression";
-        } else if ([machine isEqualToString:@"iphone19,4"] &&
-                   [build isEqualToString:@"24A94425"]) {
-            suite = @"libkrw conformance";
-        }
-        if (stableSocket || !proofDuringInit) {
-            [self setRunTitle:@"TESTING"];
-            [self appendStage:[NSString stringWithFormat:@"2/2  %@", suite]];
-            [self append:stableSocket ?
-                @"Checking a kernel read, write, restore, and 128 socket reads." :
-                @"Verifying read, write, allocation and exact restore."];
-            status = krw_run_probe();
-            if (status != KRWStatusOK) {
-                NSString *proofError = [krw_last_error() copy];
-                if (stableSocket) {
-                    int closeStatus = krw_deinit();
-                    if (closeStatus != KRWStatusOK) {
-                        [self append:[NSString stringWithFormat:
-                            @"Cleanup failed: %@", krw_last_error()]];
-                    }
-                }
-                [self appendStage:@"FAIL"];
-                [self append:proofError ?: @"Conformance failed."];
-                [self finish:status];
-                return;
-            }
-        }
-
         KRWInfo info = krw_info();
-        if (stableSocket) {
-            status = krw_deinit();
-            if (status != KRWStatusOK) {
-                [self appendStage:@"FAIL"];
-                [self append:[NSString stringWithFormat:
-                    @"Socket cleanup failed: %@", krw_last_error()]];
-                [self finish:status];
-                return;
-            }
-        }
-        [self appendStage:@"PASS"];
-        [self append:[NSString stringWithFormat:@"%@ passed.", suite]];
+        [self setRunTitle:@"READING"];
+        [self appendStage:@"2/2  Read-only kernel header test"];
         [self append:[NSString stringWithFormat:
-            @"Kernel base: %#llx\nKernel slide: %#llx\nCapabilities: %#llx",
-            info.kernelBase, info.kernelSlide, info.capabilities]];
-        [self finish:KRWStatusOK];
+            @"krw_init OK\nkernelBase=%#llx\nkernelSlide=%#llx\ncapabilities=%#llx\nprimitiveReadSize=%zu sourceGuardSize=%zu bulkReadWindow=%zu\nreversibleScratch=%#llx scratchSize=%zu",
+            info.kernelBase, info.kernelSlide, info.capabilities,
+            info.primitiveReadSize, info.sourceGuardSize,
+            info.bulkReadWindowSize, info.reversibleScratchBase,
+            info.reversibleScratchSize]];
+        [self append:@"Opening acknowledged host_statistics64 bulk session (read-only API; internal cache-pointer plumbing only)."];
+        int beginStatus = krw_kread_bulk_session_begin();
+        if (beginStatus != KRWStatusOK) {
+            NSString *beginError = [krw_last_error() copy];
+            int deinitStatus = krw_deinit();
+            [self appendStage:@"FAIL"];
+            [self append:[NSString stringWithFormat:
+                @"bulk_session_begin failed status=%d: %@\ndeinit=%d %@",
+                beginStatus, beginError ?: @"unknown", deinitStatus,
+                krw_last_error() ?: @""]];
+            [self finish:beginStatus];
+            return;
+        }
+        uint64_t header = 0;
+        int readStatus = krw_kreadbuf(info.kernelBase, &header, sizeof(header));
+        NSString *readError = [krw_last_error() copy];
+        BOOL headerOK = readStatus == KRWStatusOK &&
+            (uint32_t)header == 0xfeedfacfU;
+        [self append:[NSString stringWithFormat:
+            @"kreadbuf(kernelBase, 8) status=%d value=%#llx (low32=%#x expected=0xfeedfacf) error=%@",
+            readStatus, header, (uint32_t)header, readError ?: @""]];
+        int endStatus = krw_kread_bulk_session_end();
+        NSString *endError = [krw_last_error() copy];
+        int deinitStatus = krw_deinit();
+        NSString *deinitError = [krw_last_error() copy];
+        [self append:[NSString stringWithFormat:
+            @"bulk_session_end=%d %@\ndeinit=%d %@",
+            endStatus, endError ?: @"", deinitStatus, deinitError ?: @""]];
+        if (headerOK && endStatus == KRWStatusOK) {
+            [self appendStage:@"PASS"];
+            [self append:[NSString stringWithFormat:
+                @"READ-ONLY PASS: kernel Mach-O header qword=%#llx (magic=%#x) read at %#llx.",
+                header, (uint32_t)header, info.kernelBase]];
+            [self finish:KRWStatusOK];
+        } else {
+            [self appendStage:@"FAIL"];
+            [self append:[NSString stringWithFormat:
+                @"READ-ONLY FAIL: readStatus=%d header=%#llx endStatus=%d deinit=%d",
+                readStatus, header, endStatus, deinitStatus]];
+            [self finish:KRWStatusVerificationFailed];
+        }
     });
 }
-
 @end
 
 
@@ -302,7 +271,7 @@ static NSString *SystemValue(const char *name)
 int main(int argc, char *argv[])
 {
     @autoreleasepool {
-        setenv("TERMINUS_PREFLIGHT_ONLY", "1", 1);
+        unsetenv("TERMINUS_PREFLIGHT_ONLY");
         return UIApplicationMain(argc, argv, nil,
             NSStringFromClass(TerminusAppDelegate.class));
     }
