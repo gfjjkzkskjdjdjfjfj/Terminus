@@ -1,9 +1,9 @@
-name: Build Terminus Stage 3 Write Test IPA
+name: Build Terminus Stage 4 RemoteCall Preflight IPA
 
 on:
   workflow_dispatch:
   push:
-    branches: [ stage3-writetest ]
+    branches: [ stage4-remotecall-preflight ]
 
 jobs:
   build:
@@ -34,9 +34,9 @@ jobs:
           mkdir -p "$RUNNER_TEMP/Payload"
           cp -R "$APP_PATH" "$RUNNER_TEMP/Payload/"
           cd "$RUNNER_TEMP"
-          zip -qry Terminus-Stage3-WriteTest.ipa Payload
+          zip -qry Terminus-Stage4-RemoteCallPreflight.ipa Payload
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
-          name: Terminus-Stage3-IPA
-          path: ${{ runner.temp }}/Terminus-Stage3-WriteTest.ipa
+          name: Terminus-Stage4-IPA
+          path: ${{ runner.temp }}/Terminus-Stage4-RemoteCallPreflight.ipa
